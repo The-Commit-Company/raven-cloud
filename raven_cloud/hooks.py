@@ -125,6 +125,29 @@ add_to_apps_screen = [
 # 	"Event": "frappe.desk.doctype.event.event.has_permission",
 # }
 
+# Rows belong to sites, not to the user who wrote them. See raven_cloud.api.permission.
+permission_query_conditions = {
+    "RC Site": "raven_cloud.api.permission.rc_site_query_conditions",
+    "RC Site User": "raven_cloud.api.permission.rc_site_user_query_conditions",
+    "RC Site User Token": "raven_cloud.api.permission.rc_site_user_token_query_conditions",
+    "RC Site Channel": "raven_cloud.api.permission.rc_site_channel_query_conditions",
+    "RC Site Channel Subscription": "raven_cloud.api.permission.rc_site_channel_subscription_query_conditions",
+    "RC Invalid Tokens": "raven_cloud.api.permission.rc_invalid_tokens_query_conditions",
+    "RC Push Notification Log": "raven_cloud.api.permission.rc_push_notification_log_query_conditions",
+    "RC Push Notification Error Log": "raven_cloud.api.permission.rc_push_notification_error_log_query_conditions",
+}
+
+has_permission = {
+    "RC Site": "raven_cloud.api.permission.rc_site_has_permission",
+    "RC Site User": "raven_cloud.api.permission.rc_site_user_has_permission",
+    "RC Site User Token": "raven_cloud.api.permission.rc_site_user_token_has_permission",
+    "RC Site Channel": "raven_cloud.api.permission.rc_site_channel_has_permission",
+    "RC Site Channel Subscription": "raven_cloud.api.permission.rc_site_channel_subscription_has_permission",
+    "RC Invalid Tokens": "raven_cloud.api.permission.rc_invalid_tokens_has_permission",
+    "RC Push Notification Log": "raven_cloud.api.permission.rc_push_notification_log_has_permission",
+    "RC Push Notification Error Log": "raven_cloud.api.permission.rc_push_notification_error_log_has_permission",
+}
+
 # DocType Class
 # ---------------
 # Override standard doctype classes
@@ -151,7 +174,8 @@ add_to_apps_screen = [
 scheduler_events = {
     # "all": ["raven_cloud.tasks.all"],
     "daily": [
-        "raven_cloud.raven_cloud.doctype.rc_push_notification_log.rc_push_notification_log.cleanup_old_logs"
+        "raven_cloud.raven_cloud.doctype.rc_push_notification_log.rc_push_notification_log.cleanup_old_logs",
+        "raven_cloud.api.frappe_cloud.revoke_expired_team_keys",
     ],
     # "hourly": ["raven_cloud.tasks.hourly"],
     "weekly": [
