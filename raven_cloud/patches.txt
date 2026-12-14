@@ -7,3 +7,4 @@
 raven_cloud.patches.v1_0.backfill_weekly_summaries
 raven_cloud.patches.v1_0.cleanup_old_notification_logs
 raven_cloud.patches.v1_0.add_unique_constraint_rc_site_user_token
+raven_cloud.patches.v1_0.give_each_frappe_cloud_site_its_own_user
