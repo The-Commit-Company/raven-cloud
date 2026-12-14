@@ -8,6 +8,7 @@ from frappe import _
 from frappe.utils import now_datetime
 from frappe.utils.response import Response
 
+from raven_cloud.api.permission import is_waiting_for_site_key
 from raven_cloud.utils.fcm import get_app
 from raven_cloud.utils.notification import sanitize_fcm_data, get_background_job_id
 from raven_cloud.utils.rc_caching import get_push_tokens_for_user
@@ -490,8 +491,11 @@ def generate_api_keys():
     """
     Generate api key and api secret for the session user, stores it in User doctype and returns the api key and api secret
     """
-    frappe.only_for(["Raven Cloud User", "System Manager"])
+    from raven_cloud.api.frappe_cloud import is_frappe_cloud_user
 
+    frappe.only_for(["Raven Cloud User", "System Manager"])
+    if is_frappe_cloud_user(frappe.session.user):
+        frappe.throw(_("Frappe Cloud manages the keys of this account."), frappe.PermissionError)
 
     # storing api key and secret in a separate variable(to return) as upon saving the secret it will be a password field.
     user = frappe.get_doc("User", frappe.session.user)
@@ -509,16 +513,29 @@ def generate_api_keys():
     }
 
 
-def check_site_access(site_name: str) -> None:
+def check_site_access(site_name: str, allow_team_key: bool = True) -> None:
     """
     Only the account that registered a site may use it. A System Manager may use any site.
+    Until a Frappe Cloud site gets its own keys, its team's shared key also works, unless the
+    caller refuses it.
     """
-    owner = frappe.db.get_value("RC Site", site_name, "owner")
-    if not owner:
+    site = frappe.db.get_value(
+        "RC Site", site_name, ["owner", "frappe_cloud_team", "last_registered_by"], as_dict=True
+    )
+    if not site:
         frappe.throw(_("Site not registered on Raven Cloud, please ask your System Manager to register the site."))
 
-    if owner != frappe.session.user and "System Manager" not in frappe.get_roles():
-        frappe.throw(_("Site {0} is registered by another account.").format(site_name), frappe.PermissionError)
+    user = frappe.session.user
+    if site.owner == user or "System Manager" in frappe.get_roles():
+        return
+
+    if is_waiting_for_site_key(site, user):
+        if allow_team_key:
+            return
+        # Raven gets the site's own keys when its keys are refused.
+        frappe.throw(_("Get the keys of site {0} again.").format(site_name), frappe.AuthenticationError)
+
+    frappe.throw(_("Site {0} is registered by another account.").format(site_name), frappe.PermissionError)
 
 def get_site_user(site_name: str, user_id: str):
     """
@@ -860,7 +877,9 @@ def sync_invalid_tokens(site_name: str, batch_size: int = 10):
 
     """
     frappe.only_for("Raven Cloud User")
-    check_site_access(site_name)
+    # Raven calls this once a day, and a refused call costs no notification, so this is where a
+    # Frappe Cloud site that still uses its team's key is sent to get its own keys.
+    check_site_access(site_name, allow_team_key=False)
 
     # Get count first to determine has_more
     total_count = frappe.db.count("RC Invalid Tokens", filters={"site": site_name})
