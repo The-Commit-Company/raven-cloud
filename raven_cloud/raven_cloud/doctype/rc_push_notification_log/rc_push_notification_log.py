@@ -16,6 +16,7 @@ class RCPushNotificationLog(Document):
 		from frappe.types import DF
 
 		failed_tokens: DF.Int
+		failure_reasons: DF.SmallText | None
 		number_of_messages: DF.Int
 		number_of_tokens: DF.Int
 		site: DF.Link
