@@ -277,3 +277,7 @@ fixtures = [
 ]
 
 website_route_rules = [{'from_route': '/dashboard/<path:app_path>', 'to_route': 'dashboard'},]
+
+# Frappe 17 gives a new user a random ID. The Frappe Cloud key exchange still finds users by
+# email as their ID, so tests keep email IDs until it is changed.
+email_as_user_id_in_tests = True

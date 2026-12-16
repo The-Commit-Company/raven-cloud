@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from typing import Any
 
 import firebase_admin
@@ -9,7 +10,7 @@ from frappe.utils import now_datetime
 from frappe.utils.response import Response
 
 from raven_cloud.api.permission import is_waiting_for_site_key
-from raven_cloud.utils.fcm import get_app
+from raven_cloud.utils.fcm import get_app, get_failure_reason, is_dead_token
 from raven_cloud.utils.notification import sanitize_fcm_data, get_background_job_id
 from raven_cloud.utils.rc_caching import get_push_tokens_for_user
 
@@ -221,44 +222,7 @@ def _send(messages: Messages, site_url: str):
         # send notifications via fcm in a batch
         response = messaging.send_each(fcm_messages, app=app)
 
-        failed_tokens = []
-        success_tokens = []
-
-        # failed and success tokens is used to keep track of the count of failed and success tokens and to store the failed/invalid tokens in RC Invalid Tokens doctype
-        if response.failure_count > 0:
-            responses = response.responses
-            for idx, response in enumerate(responses):
-                if response.success:
-                    success_tokens.append(all_tokens[idx])
-                else:
-                    failed_tokens.append(all_tokens[idx])
-
-            # store the failed/invalid tokens in RC Invalid Tokens doctype
-            for token in failed_tokens:
-                # check if the token is already in the RC Invalid Tokens doctype for the same site - if not then insert it
-                if not frappe.db.exists('RC Invalid Tokens', {'site': site_url, 'invalid_token': token}):
-                    frappe.get_doc(
-                        {
-                            'doctype': 'RC Invalid Tokens',
-                            'site': site_url,
-                            'invalid_token': token,
-                        }
-                    ).insert()
-        else:
-            success_tokens = all_tokens
-
-        # store the response in RC Push Notification Log
-        frappe.get_doc(
-            {
-                'doctype': 'RC Push Notification Log',
-                'user': frappe.session.user,
-                'site': site_url,
-                'number_of_messages': len(messages),
-                'number_of_tokens': len(all_tokens),
-                'success_tokens': len(success_tokens),
-                'failed_tokens': len(failed_tokens),
-            }
-        ).insert()
+        record_result(response, all_tokens, len(messages), site_url)
 
     except Exception as e:
         frappe.get_doc(
@@ -270,6 +234,45 @@ def _send(messages: Messages, site_url: str):
                 'error_response': json.dumps(messages),
             }
         ).insert()
+
+def record_result(batch_response, tokens: list[str], number_of_messages: int, site_url: str) -> None:
+    """Mark the tokens that Firebase calls dead as invalid, and log the counts of the send.
+    Firebase answers in the order of the tokens. The log keeps why sends failed, not their content."""
+    failures = [
+        (token, response.exception)
+        for token, response in zip(tokens, batch_response.responses)
+        if not response.success
+    ]
+
+    reasons = Counter(get_failure_reason(error) for token, error in failures)
+
+    # One lookup for the whole send. A dead token is listed once per site.
+    dead = {token: get_failure_reason(error) for token, error in failures if is_dead_token(error)}
+    if dead:
+        listed = frappe.get_all(
+            "RC Invalid Tokens",
+            filters={"site": site_url, "invalid_token": ("in", list(dead))},
+            pluck="invalid_token",
+        )
+        for token, reason in dead.items():
+            if token not in listed:
+                frappe.get_doc(
+                    {"doctype": "RC Invalid Tokens", "site": site_url, "invalid_token": token, "reason": reason}
+                ).insert()
+
+    frappe.get_doc(
+        {
+            "doctype": "RC Push Notification Log",
+            "user": frappe.session.user,
+            "site": site_url,
+            "number_of_messages": number_of_messages,
+            "number_of_tokens": len(tokens),
+            "success_tokens": len(tokens) - len(failures),
+            "failed_tokens": len(failures),
+            "failure_reasons": json.dumps(reasons, sort_keys=True) if reasons else None,
+        }
+    ).insert()
+
 
 @frappe.whitelist(methods=["POST"])
 def send_to_users(messages: str, site_name: str):
@@ -442,40 +445,7 @@ def _send_to_users(messages: Messages, site_url: str):
         # send notifications via fcm in a batch
         response = messaging.send_each(fcm_messages, app=app)
 
-        failed_tokens = []
-        success_tokens = []
-
-        # failed and success tokens is used to keep track of the count of failed and success tokens and to store the failed/invalid tokens in RC Invalid Tokens doctype
-        if response.failure_count > 0:
-            responses = response.responses
-            for idx, response in enumerate(responses):
-                if response.success:
-                    success_tokens.append(all_tokens[idx])
-                else:
-                    failed_tokens.append(all_tokens[idx])
-
-            # store the failed/invalid tokens in RC Invalid Tokens doctype
-            for token in failed_tokens:
-                # check if the token is already in the RC Invalid Tokens doctype for the same site - if not then insert it
-                if not frappe.db.exists("RC Invalid Tokens", {"site": site_url, "invalid_token": token}):
-                    frappe.get_doc({
-                        "doctype": "RC Invalid Tokens",
-                        "site": site_url,
-                        "invalid_token": token,
-                    }).insert()
-        else:
-            success_tokens = all_tokens
-
-        # store the response in RC Push Notification Log
-        frappe.get_doc({
-            "doctype": "RC Push Notification Log",
-            "user": frappe.session.user,
-            "site": site_url,
-            "number_of_messages": len(messages),
-            "number_of_tokens": len(all_tokens),
-            "success_tokens": len(success_tokens),
-            "failed_tokens": len(failed_tokens),
-        }).insert()
+        record_result(response, all_tokens, len(messages), site_url)
 
     except Exception as e:
         frappe.get_doc({

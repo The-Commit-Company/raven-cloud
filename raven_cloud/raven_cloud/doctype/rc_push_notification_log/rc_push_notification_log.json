@@ -10,7 +10,8 @@
   "number_of_messages",
   "number_of_tokens",
   "success_tokens",
-  "failed_tokens"
+  "failed_tokens",
+  "failure_reasons"
  ],
  "fields": [
   {
@@ -58,12 +59,19 @@
    "label": "Site",
    "options": "RC Site",
    "reqd": 1
+  },
+  {
+   "description": "How many tokens failed, by Firebase's answer",
+   "fieldname": "failure_reasons",
+   "fieldtype": "Small Text",
+   "label": "Failure Reasons",
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-13 12:00:00.000000",
+ "modified": "2026-12-16 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Raven Cloud",
  "name": "RC Push Notification Log",

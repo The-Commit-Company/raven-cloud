@@ -15,6 +15,7 @@ class RCInvalidTokens(Document):
         from frappe.types import DF
 
         invalid_token: DF.Text
+        reason: DF.Data | None
         site: DF.Link
     # end: auto-generated types
 
