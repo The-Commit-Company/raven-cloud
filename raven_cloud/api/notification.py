@@ -11,7 +11,7 @@ from frappe.utils.response import Response
 
 from raven_cloud.api.permission import is_waiting_for_site_key
 from raven_cloud.utils.fcm import get_app, get_failure_reason, is_dead_token
-from raven_cloud.utils.notification import sanitize_fcm_data, get_background_job_id
+from raven_cloud.utils.notification import fit_push_limit, get_background_job_id, sanitize_fcm_data
 from raven_cloud.utils.rc_caching import get_push_tokens_for_user
 
 Message = dict[str, Any]
@@ -142,6 +142,8 @@ def _send(messages: Messages, site_url: str):
 
             # FCM Data payload is Map<String, String> - sanitize_fcm_data coerces all values to strings.
             data = sanitize_fcm_data(merged_data) if merged_data else None
+            # Apple refuses a push that is too large, so a long text is cut to fit.
+            body, data = fit_push_limit(title, body, data)
 
             if notif:
                 # WebpushNotification carries title/body on the wire so FCM sends the push to Safari
@@ -368,6 +370,8 @@ def _send_to_users(messages: Messages, site_url: str):
             # sanitize_fcm_data coerces every value to a string because the FCM Data payload only accepts
             # string-typed values (None/bools/numbers would be rejected by the Admin SDK at send time).
             data = sanitize_fcm_data(merged_data) if merged_data else None
+            # Apple refuses a push that is too large, so a long text is cut to fit.
+            body, data = fit_push_limit(title, body, data)
 
             if notif:
                 # WebpushNotification carries title/body on the wire so FCM sends the push to Safari
