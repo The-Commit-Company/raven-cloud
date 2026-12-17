@@ -174,8 +174,11 @@ has_permission = {
 scheduler_events = {
     # "all": ["raven_cloud.tasks.all"],
     "daily": [
-        "raven_cloud.raven_cloud.doctype.rc_push_notification_log.rc_push_notification_log.cleanup_old_logs",
         "raven_cloud.api.frappe_cloud.revoke_expired_team_keys",
+    ],
+    # On the long queue, because it may run for minutes.
+    "daily_long": [
+        "raven_cloud.raven_cloud.doctype.rc_push_notification_log.rc_push_notification_log.cleanup_old_logs",
     ],
     # "hourly": ["raven_cloud.tasks.hourly"],
     "weekly": [
