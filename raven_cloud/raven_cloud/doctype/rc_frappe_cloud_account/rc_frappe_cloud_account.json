@@ -1,0 +1,81 @@
+{
+ "actions": [],
+ "creation": "2026-12-17 12:00:00.000000",
+ "description": "The user of a Frappe Cloud team or of one of its sites. Only the Frappe Cloud key exchange and its patches write these.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "user",
+  "team",
+  "site",
+  "team_is_slug",
+  "key"
+ ],
+ "fields": [
+  {
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "User",
+   "options": "User",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "description": "Frappe Cloud's ID of the team, or its slug while Team Is Slug is set",
+   "fieldname": "team",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Team",
+   "reqd": 1
+  },
+  {
+   "description": "The site's hostname. Empty for the team's own account.",
+   "fieldname": "site",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Site"
+  },
+  {
+   "default": "0",
+   "description": "Team holds the slug of the team's ID, as recorded for accounts the old exchange made. The team's next key exchange replaces it with the ID.",
+   "fieldname": "team_is_slug",
+   "fieldtype": "Check",
+   "label": "Team Is Slug"
+  },
+  {
+   "description": "The team and site, hashed. It is unique, so a team or site has one account.",
+   "fieldname": "key",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Key",
+   "read_only": 1,
+   "unique": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "in_create": 1,
+ "links": [],
+ "modified": "2026-12-17 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Raven Cloud",
+ "name": "RC Frappe Cloud Account",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1,
+ "autoname": "hash"
+}

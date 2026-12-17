@@ -41,7 +41,8 @@ def exchange_frappe_cloud_token(token: str, site_name: str) -> dict:
 
 def is_frappe_cloud_user(user: str) -> bool:
     """Frappe Cloud token exchange owns the keys of these users."""
-    return user.endswith(FRAPPE_CLOUD_DOMAIN)
+    # TODO(slice 2, task 2): drop the address rule once the exchange records every account.
+    return bool(frappe.db.exists("RC Frappe Cloud Account", {"user": user})) or user.endswith(FRAPPE_CLOUD_DOMAIN)
 
 
 def verify_frappe_cloud_token(token: str) -> dict:
