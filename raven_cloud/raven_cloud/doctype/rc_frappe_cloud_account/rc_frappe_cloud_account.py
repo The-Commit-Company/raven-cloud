@@ -28,6 +28,6 @@ class RCFrappeCloudAccount(Document):
 
 
 def account_key(team: str, site: str | None) -> str:
-	"""The same team and site give the same key. Hashed, because a hostname can be longer than the
-	field."""
+	"""The same team and site give the same key. Hashed, because the team and the site together
+	can be longer than the field."""
 	return hashlib.sha256(f"{team}\n{site or ''}".encode()).hexdigest()[:32]

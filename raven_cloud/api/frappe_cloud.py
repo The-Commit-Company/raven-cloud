@@ -1,4 +1,3 @@
-import hashlib
 import re
 from functools import lru_cache
 
@@ -11,10 +10,19 @@ from frappe.utils import get_datetime, now_datetime
 from frappe.utils.password import remove_encrypted_password
 
 from raven_cloud.api.notification import get_push_settings
+from raven_cloud.raven_cloud.doctype.rc_frappe_cloud_account.rc_frappe_cloud_account import account_key
 
 USER_ROLE = "Raven Cloud User"
-FRAPPE_CLOUD_DOMAIN = "frappe-cloud.invalid"
+ACCOUNT = "RC Frappe Cloud Account"
+# New accounts get an address on this domain. Raven Cloud sends them no mail.
+SERVICE_EMAIL_DOMAIN = "push.ravenchat.ai"
+# The old exchange made accounts whose ID is an email on this domain.
+OLD_DOMAIN = "frappe-cloud.invalid"
 TEAM_KEYS_EXPIRE_ON = "frappe_cloud_team_keys_expire_on"
+
+
+class ConcurrentExchange(Exception):
+    """Another exchange for the team changed the rows this one read, after it began."""
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
@@ -23,26 +31,45 @@ def exchange_frappe_cloud_token(token: str, site_name: str) -> dict:
     """Register a Frappe Cloud site for its team. Return the site's own API keys and the push
     settings. Each site gets its own keys, so one site cannot use another site of the team."""
     claims = verify_frappe_cloud_token(token)
-    if site_name not in claims.get("hosts", []):
+    hosts = claims.get("hosts")
+    if not isinstance(hosts, list) or site_name not in hosts:
         frappe.throw(_("Frappe Cloud does not list {0} for this team.").format(site_name), frappe.PermissionError)
 
-    team_user = get_team_user(claims["sub"], claims.get("team_name") or claims["sub"])
-    if not team_user.enabled:
+    try:
+        return register_site(claims, site_name)
+    except (
+        frappe.UniqueValidationError,
+        frappe.DuplicateEntryError,
+        frappe.QueryDeadlockError,
+        frappe.TimestampMismatchError,
+        ConcurrentExchange,
+    ):
+        # Another exchange for the team made or changed the same account, site or keys.
+        # This transaction still reads rows as they were when it began, so the exchange starts again
+        # in a new one, which finds them. From MariaDB 11.6, a clash raises QueryDeadlockError.
+        frappe.db.rollback()
+        return register_site(claims, site_name)
+
+
+def register_site(claims: dict, site_name: str) -> dict:
+    team = claims["sub"]
+    team_name = claims.get("team_name") or team
+    team_user = get_team_user(team, team_name)
+    if not frappe.db.get_value("User", team_user, "enabled"):
         frappe.throw(_("Raven Cloud has disabled this team."), frappe.AuthenticationError)
 
-    site_user = get_site_user(team_user, site_name)
-    if not site_user.enabled:
+    site_user = get_site_user(team, team_name, site_name)
+    if not frappe.db.get_value("User", site_user, "enabled"):
         frappe.throw(_("Raven Cloud has disabled this site."), frappe.AuthenticationError)
 
-    claim_site(site_name, site_user.name, team_user.name)
-    revoke_team_key_when_unused(team_user.name)
-    return {**get_api_keys(site_user.name), **get_push_settings()}
+    claim_site(site_name, site_user, team_user)
+    revoke_team_key_when_unused(team_user)
+    return {**get_api_keys(site_user), **get_push_settings()}
 
 
 def is_frappe_cloud_user(user: str) -> bool:
     """Frappe Cloud token exchange owns the keys of these users."""
-    # TODO(slice 2, task 2): drop the address rule once the exchange records every account.
-    return bool(frappe.db.exists("RC Frappe Cloud Account", {"user": user})) or user.endswith(FRAPPE_CLOUD_DOMAIN)
+    return bool(frappe.db.exists(ACCOUNT, {"user": user}))
 
 
 def verify_frappe_cloud_token(token: str) -> dict:
@@ -74,47 +101,84 @@ def get_jwks_client(issuer: str) -> jwt.PyJWKClient:
     return jwt.PyJWKClient(f"{issuer.rstrip('/')}/api/method/central.api.jwks.get_jwks", timeout=10)
 
 
-def get_team_user(team: str, team_name: str):
-    """The team's switch: disable it to refuse keys to every site of the team. It holds no keys.
-    Its email is on the reserved .invalid domain, so it never receives mail."""
-    slug = re.sub(r"[^a-z0-9]+", "-", team.lower()).strip("-")
-    return get_or_create_user(f"{slug}@{FRAPPE_CLOUD_DOMAIN}", team_name)
+def get_team_user(team: str, team_name: str) -> str:
+    """The team's switch: disable it to refuse keys to every site of the team. The exchange gives
+    it no keys; a team key the old exchange gave it is revoked once the team's sites have their own."""
+    account = frappe.db.get_value(ACCOUNT, {"key": account_key(team, None)}, ["user", "team_is_slug"], as_dict=True)
+    if account and not account.team_is_slug:
+        return account.user
+    # A team whose ID is its own slug finds its old account by key, but the account still has to
+    # be marked as holding the ID.
+    replace_slug(team)
+    return get_or_create_account(team, None, team, team_name)
 
 
-def get_site_user(team_user, site_name: str):
+def get_site_user(team: str, team_name: str, site_name: str) -> str:
     """The user that owns one site of the team and holds that site's keys."""
-    return get_or_create_user(get_site_user_email(team_user.name, site_name), team_user.first_name)
+    return get_or_create_account(team, site_name, site_name, team_name)
 
 
-def get_site_user_email(team_user: str, site_name: str) -> str:
-    """For example acme.frappe.cloud@team-0042.frappe-cloud.invalid. The migration relies on it."""
-    domain = f"{team_user.split('@')[0]}.{FRAPPE_CLOUD_DOMAIN}"
-    local_part = site_name.lower()
-    if len(local_part) + len(domain) + 1 > 140:
-        # A user name holds at most 140 characters, so a long hostname is replaced by its hash.
-        local_part = hashlib.sha256(local_part.encode()).hexdigest()[:32]
-    return f"{local_part}@{domain}"
+def find_account_user(team: str, site: str | None) -> str | None:
+    return frappe.db.get_value(ACCOUNT, {"key": account_key(team, site)}, "user")
 
 
-def get_or_create_user(email: str, first_name: str):
-    if not frappe.db.exists("User", email):
-        # The caller is a guest that the signed token identifies, so no session user can insert.
-        # Two requests for a new user can arrive together, so the second insert is skipped.
-        frappe.get_doc(
-            {
-                "doctype": "User",
-                "email": email,
-                "first_name": first_name,
-                "send_welcome_email": 0,
-                "roles": [{"role": USER_ROLE}],
-            }
-        ).insert(ignore_permissions=True, ignore_if_duplicate=True)
+def replace_slug(team: str) -> None:
+    """Accounts the old exchange made know their team only by its slug. The team's first exchange
+    since then writes the team's ID in its place, on the team's account and on its sites'."""
+    for name in frappe.get_all(ACCOUNT, filters={"team": slug(team), "team_is_slug": 1}, pluck="name"):
+        account = frappe.get_doc(ACCOUNT, name)
+        account.team = team
+        account.team_is_slug = 0
+        account.save(ignore_permissions=True)
 
-    return frappe.get_doc("User", email)
+
+def get_or_create_account(team: str, site: str | None, email_label: str, first_name: str) -> str:
+    """The user of the team's account, or of its site's. A new one is created when there is none.
+    Only the record makes a user an account: its ID and its address count for nothing."""
+    if user := find_account_user(team, site):
+        return user
+
+    user = create_service_user(make_service_email(email_label), first_name)
+    frappe.get_doc({"doctype": ACCOUNT, "user": user, "team": team, "site": site}).insert(ignore_permissions=True)
+    return user
+
+
+def create_service_user(email: str, first_name: str) -> str:
+    """The user of a new account. It has no password and gets no mail; a site's account holds the
+    site's API keys."""
+    # The caller is a guest that the signed token identifies, so no session user can insert.
+    user = frappe.get_doc(
+        {
+            "doctype": "User",
+            "email": email,
+            "first_name": first_name,
+            "send_welcome_email": 0,
+            "roles": [{"role": USER_ROLE}],
+        }
+    ).insert(ignore_permissions=True)
+    frappe.get_doc({"doctype": "Email Unsubscribe", "email": email, "global_unsubscribe": 1}).insert(
+        ignore_permissions=True
+    )
+    return user.name
+
+
+def make_service_email(label: str) -> str:
+    """For example acme.frappe.cloud.3f9a1c07be@push.ravenchat.ai. The random part means nobody
+    can sign up with the address first."""
+    label = re.sub(r"[^a-z0-9.-]+", "-", label.lower())
+    label = re.sub(r"\.{2,}", ".", label)[:40].strip(".-")
+    suffix = frappe.generate_hash(length=10)
+    return f"{label}.{suffix}@{SERVICE_EMAIL_DOMAIN}" if label else f"{suffix}@{SERVICE_EMAIL_DOMAIN}"
+
+
+def slug(team: str) -> str:
+    """The old exchange's form of the team's ID. It is what the records of its accounts hold."""
+    return re.sub(r"[^a-z0-9]+", "-", team.lower()).strip("-")
 
 
 def get_api_keys(user: str) -> dict:
-    """The user's keys, created once. The row lock stops two sites from creating different keys."""
+    """The user's keys, created once. The row lock stops two exchanges of the site from creating
+    different keys."""
     doc = frappe.get_doc("User", user, for_update=True)
     if not doc.api_key:
         doc.api_key = frappe.generate_hash(length=15)
@@ -122,6 +186,14 @@ def get_api_keys(user: str) -> dict:
         # The caller is a guest that the signed token identifies, so no session user can save.
         doc.save(ignore_permissions=True)
 
+    if api_secret := doc.get_password("api_secret", raise_exception=False):
+        return {"api_key": doc.api_key, "api_secret": api_secret}
+
+    # The locked read above sees keys another exchange made after this transaction began. A plain
+    # read does not, and neither did the read of the secret.
+    if not frappe.db.get_value("User", user, "api_key"):
+        raise ConcurrentExchange
+    # The keys were there when the transaction began, so the secret is. Raise why it cannot be read.
     return {"api_key": doc.api_key, "api_secret": doc.get_password("api_secret")}
 
 
@@ -172,7 +244,7 @@ def revoke_expired_team_keys() -> None:
         return
 
     team_users = frappe.get_all(
-        "User", filters={"name": ("like", f"%@{FRAPPE_CLOUD_DOMAIN}"), "api_key": ("is", "set")}, pluck="name"
+        "User", filters={"name": ("like", f"%@{OLD_DOMAIN}"), "api_key": ("is", "set")}, pluck="name"
     )
     for team_user in team_users:
         revoke_team_key(team_user)

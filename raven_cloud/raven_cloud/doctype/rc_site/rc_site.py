@@ -35,6 +35,11 @@ class RCSite(Document):
 		if not self.frappe_cloud_team:
 			frappe.throw(_("Frappe Cloud did not register this site."))
 
-		site_users = frappe.get_all("RC Site", filters={"frappe_cloud_team": self.frappe_cloud_team}, pluck="owner")
-		for user in {self.frappe_cloud_team, *site_users}:
-			frappe.db.set_value("User", user, "enabled", 0)
+		# The accounts of the team's sites include those whose site was deleted or taken over: they
+		# still hold keys. The database compares the team without regard to case, and team IDs may
+		# differ only in it, so the match is checked here.
+		team = frappe.db.get_value("RC Frappe Cloud Account", {"user": self.frappe_cloud_team}, "team")
+		accounts = frappe.get_all("RC Frappe Cloud Account", filters={"team": team}, fields=["user", "team"]) if team else []
+		site_owners = frappe.get_all("RC Site", filters={"frappe_cloud_team": self.frappe_cloud_team}, pluck="owner")
+		users = {self.frappe_cloud_team, *site_owners, *(account.user for account in accounts if account.team == team)}
+		frappe.db.set_value("User", {"name": ("in", list(users))}, "enabled", 0)
