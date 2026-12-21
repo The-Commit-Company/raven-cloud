@@ -1,11 +1,16 @@
 # Copyright (c) 2025, The Commit Company (Algocode Technologies Private Limited) and contributors
 # For license information, please see license.txt
 
-import time
-
 import frappe
 from frappe.model.document import Document
-from frappe.utils import add_to_date, get_datetime, getdate
+from frappe.utils import add_to_date, get_datetime
+
+from raven_cloud.raven_cloud.doctype.rc_push_notification_weekly_summary.rc_push_notification_weekly_summary import (
+	LOG,
+	SUMMARY,
+	get_weeks_with_logs,
+)
+from raven_cloud.utils import log_clearing
 
 
 class RCPushNotificationLog(Document):
@@ -26,60 +31,26 @@ class RCPushNotificationLog(Document):
 		user: DF.Link
 	# end: auto-generated types
 
-	pass
+	@staticmethod
+	def clear_old_logs(days: int = 30) -> None:
+		"""Delete the logs older than the days whose week has a summary for their site.
 
+		Frappe calls this each night with the days in Log Settings. See `raven_cloud.utils.log_clearing`."""
+		cutoff = log_clearing.get_cutoff(days)
+		stop_at = log_clearing.stop_time()
 
-KEEP_DAYS = 30
-BATCH_SIZE = 2000
-# The long queue stops a job after 25 minutes. The cleanup stops itself before that.
-MAX_SECONDS = 15 * 60
+		for week_start, week_end in get_weeks_with_logs(before=cutoff):
+			summarised_sites = frappe.get_all(
+				SUMMARY, filters={"week_start_date": week_start, "site": ("is", "set")}, pluck="site"
+			)
+			if not summarised_sites:
+				continue
 
-
-def cleanup_old_logs():
-    """Delete the logs older than 30 days whose week has a summary for their site. Runs each night.
-
-    The logs are deleted a batch at a time and each batch is committed, so rows are locked only
-    briefly and the sends of that night can still write their logs. A night that runs out of time
-    leaves the rest to the next night. An error is raised, so the scheduler marks the job failed."""
-    cutoff = get_datetime(add_to_date(getdate(), days=-KEEP_DAYS))
-    stop_at = time.monotonic() + MAX_SECONDS
-
-    for (week_start, week_end), sites in get_summarised_weeks(cutoff).items():
-        # The week that holds the cutoff is deleted up to the cutoff only.
-        before = min(get_datetime(add_to_date(week_end, days=1)), cutoff)
-        while True:
-            logs = frappe.get_all(
-                "RC Push Notification Log",
-                filters=[
-                    ["creation", ">=", get_datetime(week_start)],
-                    ["creation", "<", before],
-                    ["site", "in", sites],
-                ],
-                pluck="name",
-                order_by="creation asc",
-                limit=BATCH_SIZE,
-            )
-            if not logs:
-                break
-
-            frappe.db.delete("RC Push Notification Log", {"name": ("in", logs)})
-            frappe.db.commit()
-
-            if time.monotonic() >= stop_at:
-                return
-            if len(logs) < BATCH_SIZE:
-                break
-
-
-def get_summarised_weeks(cutoff) -> dict[tuple, list[str]]:
-    """The sites that have a summary, for each week that starts before the cutoff. Oldest first."""
-    summaries = frappe.get_all(
-        "RC Push Notification Weekly Summary",
-        filters={"week_start_date": ("<", cutoff), "week_end_date": ("is", "set"), "site": ("is", "set")},
-        fields=["site", "week_start_date", "week_end_date"],
-        order_by="week_start_date asc",
-    )
-    weeks = {}
-    for summary in summaries:
-        weeks.setdefault((summary.week_start_date, summary.week_end_date), []).append(summary.site)
-    return weeks
+			filters = [
+				["creation", ">=", get_datetime(week_start)],
+				# The week that holds the cutoff is deleted up to the cutoff only.
+				["creation", "<", min(get_datetime(add_to_date(week_end, days=1)), cutoff)],
+				["site", "in", summarised_sites],
+			]
+			if not log_clearing.delete_in_batches(LOG, filters, stop_at):
+				return
