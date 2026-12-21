@@ -1,8 +1,9 @@
 # Copyright (c) 2025, The Commit Company (Algocode Technologies Private Limited) and contributors
 # For license information, please see license.txt
 
-# import frappe
 from frappe.model.document import Document
+
+from raven_cloud.utils import log_clearing
 
 
 class RCPushNotificationErrorLog(Document):
@@ -20,4 +21,11 @@ class RCPushNotificationErrorLog(Document):
 		user: DF.Link
 	# end: auto-generated types
 
-	pass
+	@staticmethod
+	def clear_old_logs(days: int = 30) -> None:
+		"""Delete the error logs older than the days.
+
+		Frappe calls this each night with the days in Log Settings. See `raven_cloud.utils.log_clearing`.
+		Nothing is counted from an error log, so unlike the push logs it does not wait for a weekly summary."""
+		filters = [["creation", "<", log_clearing.get_cutoff(days)]]
+		log_clearing.delete_in_batches("RC Push Notification Error Log", filters, log_clearing.stop_time())
