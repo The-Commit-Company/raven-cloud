@@ -10,7 +10,7 @@ from frappe.utils import now_datetime
 from frappe.utils.response import Response
 
 from raven_cloud.api.permission import is_waiting_for_site_key
-from raven_cloud.utils.fcm import get_app, get_failure_reason, is_dead_token
+from raven_cloud.utils.fcm import describe_error, get_app, get_failure_reason, is_dead_token, sign_in
 from raven_cloud.utils.notification import fit_push_limit, get_background_job_id, sanitize_fcm_data
 from raven_cloud.utils.rc_caching import get_push_tokens_for_user
 
@@ -221,21 +221,53 @@ def _send(messages: Messages, site_url: str):
                 fcm_messages.append(fcm_message)
                 all_tokens.append(token)
 
-        # send notifications via fcm in a batch
-        response = messaging.send_each(fcm_messages, app=app)
-
-        record_result(response, all_tokens, len(messages), site_url)
-
     except Exception as e:
-        frappe.get_doc(
-            {
-                'doctype': 'RC Push Notification Error Log',
-                'user': frappe.session.user,
-                'site': site_url,
-                'error_traceback': frappe.get_traceback(e),
-                'error_response': json.dumps(messages),
-            }
-        ).insert()
+        record_error(e, "build", len(messages), len(all_tokens), site_url)
+        return
+
+    deliver(app, fcm_messages, all_tokens, len(messages), site_url)
+
+
+def deliver(app, fcm_messages: list, tokens: list[str], number_of_messages: int, site_url: str) -> None:
+    """Sign in to Google, send the batch and record its result. A failure is logged with its step."""
+    if not fcm_messages:
+        return
+
+    stage = "sign_in"
+    try:
+        sign_in(app)
+        stage = "send"
+        response = messaging.send_each(fcm_messages, app=app)
+        stage = "record"
+        record_result(response, tokens, number_of_messages, site_url)
+    except Exception as e:
+        record_error(e, stage, number_of_messages, len(tokens), site_url)
+
+
+def record_error(error: Exception, stage: str, number_of_messages: int, number_of_tokens: int, site_url: str) -> None:
+    """Log a send that failed as a whole: the step that failed and what Google answered.
+
+    The steps are "build", "sign_in", "send" and "record". At "record" Firebase had taken the
+    messages, and only their log was not written. The messages and the tokens are counted, not
+    kept, and the traceback is the plain one, without the values of variables. What the log says
+    of an error that is not Google's is that error's own text."""
+    frappe.get_doc(
+        {
+            "doctype": "RC Push Notification Error Log",
+            "user": frappe.session.user,
+            "site": site_url,
+            "error_traceback": frappe.get_traceback(),
+            "error_response": json.dumps(
+                {
+                    "stage": stage,
+                    **describe_error(error),
+                    "messages": number_of_messages,
+                    "tokens": number_of_tokens,
+                }
+            ),
+        }
+    ).insert()
+
 
 def record_result(batch_response, tokens: list[str], number_of_messages: int, site_url: str) -> None:
     """Mark the tokens that Firebase calls dead as invalid, and log the counts of the send.
@@ -443,22 +475,11 @@ def _send_to_users(messages: Messages, site_url: str):
                 )
                 fcm_messages.append(fcm_message)
 
-        if not fcm_messages:
-            return
-
-        # send notifications via fcm in a batch
-        response = messaging.send_each(fcm_messages, app=app)
-
-        record_result(response, all_tokens, len(messages), site_url)
-
     except Exception as e:
-        frappe.get_doc({
-            "doctype": "RC Push Notification Error Log",
-            "user": frappe.session.user,
-            "site": site_url,
-            "error_traceback": frappe.get_traceback(e),
-            "error_response": json.dumps(messages),
-        }).insert()
+        record_error(e, "build", len(messages), len(all_tokens), site_url)
+        return
+
+    deliver(app, fcm_messages, all_tokens, len(messages), site_url)
 
 @frappe.whitelist(methods=["POST"])
 def generate_api_keys():
@@ -579,6 +600,8 @@ def import_user_tokens(site_name: str, tokens: str):
     """
     check_site_access(site_name)
 
+    # A sync that fails is undone to here, so that only its failure is saved.
+    frappe.db.savepoint("token_sync")
     try:
         if isinstance(tokens, str):
             tokens = json.loads(tokens)
@@ -611,7 +634,9 @@ def import_user_tokens(site_name: str, tokens: str):
             frappe.qb.from_(rc_site_user_token)
             .inner_join(rc_site_user)
             .on(rc_site_user_token.user == rc_site_user.name)
-            .select(rc_site_user_token.fcm_token, rc_site_user_token.name, rc_site_user.user_id)
+            .select(
+                rc_site_user_token.fcm_token, rc_site_user_token.name, rc_site_user_token.user, rc_site_user.user_id
+            )
             .where(rc_site_user.site == site_name)
             .where(rc_site_user.user_id.isin(incoming_users))
         )
@@ -638,6 +663,9 @@ def import_user_tokens(site_name: str, tokens: str):
 
 
         user_map = {}
+        # The tokens each site user has once the deletions above are done.
+        deleted = set(tokens_to_delete)
+        on_server = {(row["user"], row["fcm_token"]) for row in existing_tokens if row["name"] not in deleted}
 
         for token in tokens_to_add:
             user_id = token.get("user")
@@ -653,6 +681,12 @@ def import_user_tokens(site_name: str, tokens: str):
                     }).insert().name
 
                 user_map[user_id] = user
+
+            # A site can send a token twice for a user, or under two spellings of the user's ID that
+            # the database takes for one user.
+            if (user_map[user_id], fcm_token) in on_server:
+                continue
+            on_server.add((user_map[user_id], fcm_token))
 
             frappe.get_doc({
                 "doctype": "RC Site User Token",
@@ -672,6 +706,10 @@ def import_user_tokens(site_name: str, tokens: str):
             update_modified=False,
         )
     except Exception as e:
+        # After a deadlock the database has undone the whole sync already, and the savepoint with it.
+        # Not frappe.db.is_deadlocked: older Frappe does not know its own error by that check.
+        if not isinstance(e, frappe.QueryDeadlockError):
+            frappe.db.rollback(save_point="token_sync")
         frappe.db.set_value(
             "RC Site",
             site_name,
@@ -683,7 +721,13 @@ def import_user_tokens(site_name: str, tokens: str):
             update_modified=False,
         )
         frappe.log_error(title=f"Error syncing user tokens for {site_name}", message=frappe.get_traceback())
-        frappe.throw(_(f"Error syncing user tokens for {site_name} - {str(e)}"))
+        # Answered, not raised: Frappe rolls back a request that ends in an error, and the failure
+        # recorded above would go with it. Raven 2.8.10 and later log the message of an answer that
+        # is not a success. Older ones do not read the answer: for them the failure is recorded here only.
+        return {
+            "status": "failed",
+            "message": _("Error syncing user tokens for {0} - {1}").format(site_name, str(e)),
+        }
 
     return {
         "status": "success",

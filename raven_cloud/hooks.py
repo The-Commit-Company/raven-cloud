@@ -176,10 +176,6 @@ scheduler_events = {
     "daily": [
         "raven_cloud.api.frappe_cloud.revoke_expired_team_keys",
     ],
-    # On the long queue, because it may run for minutes.
-    "daily_long": [
-        "raven_cloud.raven_cloud.doctype.rc_push_notification_log.rc_push_notification_log.cleanup_old_logs",
-    ],
     # "hourly": ["raven_cloud.tasks.hourly"],
     "weekly": [
         "raven_cloud.raven_cloud.doctype.rc_push_notification_weekly_summary.rc_push_notification_weekly_summary.aggregate_weekly_logs"
@@ -265,9 +261,12 @@ scheduler_events = {
 # Automatically update python controller files with type annotations for this app.
 export_python_type_annotations = True
 
-# default_log_clearing_doctypes = {
-# 	"Logging DocType Name": 30  # days to retain logs
-# }
+# Frappe's nightly clean-up deletes these logs with its own. The days can be changed in Log Settings.
+# A push log is deleted only once its week has a summary. `bench clear-log-table` does not check that.
+default_log_clearing_doctypes = {
+    "RC Push Notification Log": 30,
+    "RC Push Notification Error Log": 30,
+}
 
 
 fixtures = [
